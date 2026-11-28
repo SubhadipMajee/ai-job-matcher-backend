@@ -3,9 +3,12 @@ Tests for AI Job Matcher backend.
 Covers matching logic, diff engine, cache operations, and protected routes.
 """
 
+import time
 import pytest
 from fastapi.testclient import TestClient
+from jose import jwt
 from api import app
+from src.auth import get_current_user, _get_jwks
 from src.matcher import match_skills
 from src.diff_engine import compute_diff, diff_summary
 from src.cache import (
@@ -81,17 +84,34 @@ def test_job_cache_lifecycle():
     assert get_cached_jobs(key) is None
 
 
-# ── 4. API Integration Tests ────────────────────────────────────────────────
+# ── 4. API Integration & Auth Tests ─────────────────────────────────────────
 
-def test_endpoint_cache_info():
-    response = client.get("/cache/info")
+@pytest.fixture
+def authed_client():
+    app.dependency_overrides[get_current_user] = lambda: {
+        "sub": "test-user-123",
+        "email": "test@example.com",
+        "aud": "authenticated",
+    }
+    yield client
+    app.dependency_overrides.clear()
+
+
+def test_endpoint_health_public():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_endpoint_cache_info(authed_client):
+    response = authed_client.get("/cache/info")
     assert response.status_code == 200
     data = response.json()
     assert "cached_queries_count" in data
 
 
-def test_endpoint_match():
-    response = client.post(
+def test_endpoint_match(authed_client):
+    response = authed_client.post(
         "/match",
         data={
             "resume_skills": '["Python", "FastAPI"]',
@@ -105,9 +125,9 @@ def test_endpoint_match():
     assert data["match_score"] == 50.0
 
 
-def test_endpoint_match_with_job_description(monkeypatch):
+def test_endpoint_match_with_job_description(authed_client, monkeypatch):
     monkeypatch.setattr("api.extract_skills", lambda desc, source: ["python", "react"])
-    response = client.post(
+    response = authed_client.post(
         "/match",
         data={
             "resume_skills": '["Python", "FastAPI"]',
@@ -121,8 +141,8 @@ def test_endpoint_match_with_job_description(monkeypatch):
     assert data["match_score"] == 50.0
 
 
-def test_endpoint_diff_resume():
-    response = client.post(
+def test_endpoint_diff_resume(authed_client):
+    response = authed_client.post(
         "/diff-resume",
         data={
             "original_text": "Skill: Python",
@@ -135,10 +155,57 @@ def test_endpoint_diff_resume():
     assert "summary" in data
 
 
-def test_endpoint_protected_without_auth():
-    # Should reject with 401 when Authorization header is missing
-    response = client.get("/resume")
+@pytest.mark.parametrize("method,path,kwargs", [
+    ("GET", "/resume", {}),
+    ("GET", "/tracker", {}),
+    ("GET", "/searches", {}),
+    ("GET", "/jobs/saved", {}),
+    ("GET", "/cache/info", {}),
+    ("POST", "/cache/clear", {}),
+    ("POST", "/fetch-jobs", {"data": {"job_role": "developer"}}),
+    ("POST", "/match", {"data": {"resume_skills": '["Python"]', "job_skills": '["Python"]'}}),
+    ("POST", "/job-skills", {"data": {"job_description": "Python"}}),
+    ("POST", "/optimize-resume", {"data": {"resume_text": "dev", "missing_skills": '["AWS"]'}}),
+    ("POST", "/generate-email", {"data": {"resume_text": "dev", "job_title": "SWE", "company": "Acme"}}),
+    ("POST", "/ats-score", {"data": {"resume_text": "dev", "job_description": "Python"}}),
+    ("POST", "/skill-roadmap", {"data": {"missing_skills": '["AWS"]'}}),
+    ("POST", "/tailor-resume", {"data": {"resume_text": "dev", "job_description": "Python"}}),
+    ("POST", "/diff-resume", {"data": {"original_text": "a", "tailored_text": "b"}}),
+    ("POST", "/semantic-match", {"data": {"resume_skills": '["Python"]', "job_description": "Python"}}),
+    ("POST", "/interview-prep", {"data": {"resume_text": "dev", "job_description": "Python"}}),
+    ("POST", "/apply-pack", {"data": {"resume_text": "dev", "job_title": "SWE", "company": "Acme", "job_description": "Python"}}),
+])
+def test_all_protected_endpoints_reject_unauthenticated(method, path, kwargs):
+    app.dependency_overrides.clear()
+    response = client.request(method, path, **kwargs)
     assert response.status_code == 401
+
+
+def test_parse_resume_rejects_unauthenticated():
+    app.dependency_overrides.clear()
+    response = client.post("/parse-resume", files={"file": ("resume.pdf", b"%PDF-1.4", "application/pdf")})
+    assert response.status_code == 401
+
+
+def test_expired_and_invalid_tokens_rejected(monkeypatch):
+    app.dependency_overrides.clear()
+    secret = "test-secret-key"
+    mock_jwks = {"keys": [{"kid": "test-kid", "kty": "oct", "k": "dGVzdC1zZWNyZXQta2V5"}]}
+    monkeypatch.setattr("src.auth._get_jwks", lambda: mock_jwks)
+
+    # 1. Completely malformed token
+    r_bad = client.get("/cache/info", headers={"Authorization": "Bearer not-a-jwt"})
+    assert r_bad.status_code == 401
+
+    # 2. Expired token
+    expired_token = jwt.encode(
+        {"sub": "u1", "aud": "authenticated", "exp": int(time.time()) - 60},
+        secret,
+        algorithm="HS256",
+        headers={"kid": "test-kid"},
+    )
+    r_exp = client.get("/cache/info", headers={"Authorization": f"Bearer {expired_token}"})
+    assert r_exp.status_code == 401
 
 
 def test_endpoint_digest_without_secret():

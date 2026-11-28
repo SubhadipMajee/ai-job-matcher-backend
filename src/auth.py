@@ -85,6 +85,7 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authorization header missing. "
                    "Add 'Authorization: Bearer <your_supabase_access_token>'",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
     token = credentials.credentials
@@ -97,8 +98,13 @@ def get_current_user(
         # Step 2: fetch (or retrieve from cache) Supabase's public JWKS
         jwks = _get_jwks()
 
-        # Step 3: find the right public key for this token
-        public_key = _find_key(jwks, kid)
+        # Step 3: find the right public key for this token (refresh JWKS once on miss)
+        try:
+            public_key = _find_key(jwks, kid)
+        except HTTPException:
+            _get_jwks.cache_clear()
+            jwks = _get_jwks()
+            public_key = _find_key(jwks, kid)
 
         # Step 4: fully verify the token (signature + expiry + audience)
         # Supabase supports ES256 (ECC P-256, new default) and RS256.
@@ -115,4 +121,5 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Invalid or expired token: {exc}",
+            headers={"WWW-Authenticate": "Bearer"},
         )

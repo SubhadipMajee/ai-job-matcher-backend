@@ -9,7 +9,7 @@ try:
 except ImportError:
     has_slowapi = False
 
-import shutil, os, json
+import shutil, os, json, tempfile
 
 from src.resume_parser import extract_text_from_pdf
 from src.job_scraper import fetch_jobs
@@ -50,13 +50,26 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
 @app.post("/parse-resume")
-async def parse_resume(file: UploadFile = File(...)):
-    with open("temp_resume.pdf", "wb") as f:
-        shutil.copyfileobj(file.file, f)
-    text = extract_text_from_pdf("temp_resume.pdf")
-    skills = extract_skills(text, "resume")
-    return {"resume_text": text, "resume_skills": skills}
+async def parse_resume(
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+):
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            shutil.copyfileobj(file.file, tmp)
+            tmp_path = tmp.name
+        text = extract_text_from_pdf(tmp_path)
+        skills = extract_skills(text, "resume")
+        return {"resume_text": text, "resume_skills": skills}
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 @app.post("/fetch-jobs")
 async def get_jobs(
@@ -65,7 +78,8 @@ async def get_jobs(
     job_type: str = Form(""),
     company_type: str = Form(""),
     experience_level: str = Form(""),
-    resume_skills: str = Form("[]")
+    resume_skills: str = Form("[]"),
+    user: dict = Depends(get_current_user),
 ):
     try:
         parsed_skills = json.loads(resume_skills) if resume_skills else []
@@ -88,6 +102,7 @@ async def get_match(
     resume_skills: str = Form(...),
     job_skills: str | None = Form(None),
     job_description: str | None = Form(None),
+    user: dict = Depends(get_current_user),
 ):
     try:
         r_skills = json.loads(resume_skills)
@@ -110,27 +125,46 @@ async def get_match(
     return result
 
 @app.post("/job-skills")
-async def get_job_skills(job_description: str = Form(...)):
+async def get_job_skills(
+    job_description: str = Form(...),
+    user: dict = Depends(get_current_user),
+):
     skills = extract_skills(job_description, "job description")
     return {"job_skills": skills}
 
 @app.post("/optimize-resume")
-async def improve_resume(resume_text: str = Form(...), missing_skills: str = Form(...)):
+async def improve_resume(
+    resume_text: str = Form(...),
+    missing_skills: str = Form(...),
+    user: dict = Depends(get_current_user),
+):
     improved = optimize_resume(resume_text, json.loads(missing_skills))
     return {"improved_resume": improved}
 
 @app.post("/generate-email")
-async def get_email(resume_text: str = Form(...), job_title: str = Form(...), company: str = Form(...)):
+async def get_email(
+    resume_text: str = Form(...),
+    job_title: str = Form(...),
+    company: str = Form(...),
+    user: dict = Depends(get_current_user),
+):
     email = generate_email(resume_text, job_title, company)
     return {"email": email}
 
 @app.post("/ats-score")
-async def get_ats(resume_text: str = Form(...), job_description: str = Form(...)):
+async def get_ats(
+    resume_text: str = Form(...),
+    job_description: str = Form(...),
+    user: dict = Depends(get_current_user),
+):
     result = ats_score(resume_text, job_description)
     return result
 
 @app.post("/skill-roadmap")
-async def get_roadmap(missing_skills: str = Form(...)):
+async def get_roadmap(
+    missing_skills: str = Form(...),
+    user: dict = Depends(get_current_user),
+):
     skills = json.loads(missing_skills)
     result = skill_roadmap(skills)
     return {"roadmap": result}
@@ -138,7 +172,8 @@ async def get_roadmap(missing_skills: str = Form(...)):
 @app.post("/tailor-resume")
 async def tailor_resume_endpoint(
     resume_text: str = Form(...),
-    job_description: str = Form(...)\
+    job_description: str = Form(...),
+    user: dict = Depends(get_current_user),
 ):
     result = tailor_resume(resume_text, job_description)
     return {"tailored_resume": result}
@@ -407,6 +442,7 @@ async def delete_tracker(
 async def get_resume_diff(
     original_text: str = Form(...),
     tailored_text: str = Form(...),
+    user: dict = Depends(get_current_user),
 ):
     """
     Compute structured line-by-line diff comparing original vs tailored resume.
@@ -422,6 +458,7 @@ async def get_semantic_match(
     resume_skills: str = Form(...),
     job_description: str = Form(...),
     threshold: int = Form(50),
+    user: dict = Depends(get_current_user),
 ):
     """
     Perform semantic skill matching via Groq LLM.
@@ -440,6 +477,7 @@ async def get_semantic_match(
 async def get_interview_prep(
     resume_text: str = Form(...),
     job_description: str = Form(...),
+    user: dict = Depends(get_current_user),
 ):
     """
     Generate customized interview preparation questions, behavioral questions,
@@ -452,13 +490,13 @@ async def get_interview_prep(
 # ── Feature 5: Cache Management ──────────────────────────────────────────────
 
 @app.get("/cache/info")
-async def cache_info():
+async def cache_info(user: dict = Depends(get_current_user)):
     """Return in-memory JSearch cache stats."""
     return get_cache_info()
 
 
 @app.post("/cache/clear")
-async def cache_clear():
+async def cache_clear(user: dict = Depends(get_current_user)):
     """Clear in-memory cache to force fresh JSearch lookups."""
     clear_job_cache()
     return {"status": "cache cleared"}
@@ -473,6 +511,7 @@ async def get_apply_pack(
     company: str = Form(...),
     job_description: str = Form(...),
     link: str = Form(""),
+    user: dict = Depends(get_current_user),
 ):
     """
     Generate an Assisted Apply Pack for the candidate:
