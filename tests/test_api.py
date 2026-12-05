@@ -207,6 +207,58 @@ def test_expired_and_invalid_tokens_rejected(monkeypatch):
     r_exp = client.get("/cache/info", headers={"Authorization": f"Bearer {expired_token}"})
     assert r_exp.status_code == 401
 
+    # 3. Wrong audience
+    wrong_aud_token = jwt.encode(
+        {"sub": "u1", "aud": "anon", "exp": int(time.time()) + 300},
+        secret,
+        algorithm="HS256",
+        headers={"kid": "test-kid"},
+    )
+    r_aud = client.get("/cache/info", headers={"Authorization": f"Bearer {wrong_aud_token}"})
+    assert r_aud.status_code == 401
+
+
+def test_valid_token_accepted_end_to_end(monkeypatch):
+    app.dependency_overrides.clear()
+    secret = "test-secret-key"
+    mock_jwks = {"keys": [{"kid": "test-kid", "kty": "oct", "k": "dGVzdC1zZWNyZXQta2V5"}]}
+    monkeypatch.setattr("src.auth._get_jwks", lambda: mock_jwks)
+
+    valid_token = jwt.encode(
+        {"sub": "u1", "email": "user@example.com", "aud": "authenticated", "exp": int(time.time()) + 300},
+        secret,
+        algorithm="HS256",
+        headers={"kid": "test-kid"},
+    )
+    r_ok = client.get("/cache/info", headers={"Authorization": f"Bearer {valid_token}"})
+    assert r_ok.status_code == 200
+    assert "cached_queries_count" in r_ok.json()
+
+
+def test_jwks_refresh_on_unknown_kid(monkeypatch):
+    app.dependency_overrides.clear()
+    secret = "test-secret-key"
+    calls = {"count": 0}
+
+    def fake_get_jwks():
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return {"keys": [{"kid": "old-kid", "kty": "oct", "k": "dGVzdC1zZWNyZXQta2V5"}]}
+        return {"keys": [{"kid": "new-kid", "kty": "oct", "k": "dGVzdC1zZWNyZXQta2V5"}]}
+
+    fake_get_jwks.cache_clear = lambda: None
+    monkeypatch.setattr("src.auth._get_jwks", fake_get_jwks)
+
+    token = jwt.encode(
+        {"sub": "u1", "aud": "authenticated", "exp": int(time.time()) + 300},
+        secret,
+        algorithm="HS256",
+        headers={"kid": "new-kid"},
+    )
+    r_ok = client.get("/cache/info", headers={"Authorization": f"Bearer {token}"})
+    assert r_ok.status_code == 200
+    assert calls["count"] == 2
+
 
 def test_endpoint_digest_without_secret():
     # Should reject with 401 when X-Digest-Secret is missing
