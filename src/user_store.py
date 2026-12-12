@@ -47,12 +47,17 @@ from src.supabase_client import _client
 
 # ── Resume ───────────────────────────────────────────────────────────────────
 
-def save_resume(user_id: str, resume_text: str, resume_skills: list[str]) -> None:
+def save_resume(
+    user_id: str,
+    resume_text: str,
+    resume_skills: list[str],
+    access_token: str | None = None,
+) -> None:
     """
     Upsert the user's parsed resume into user_profiles.
     'Upsert' means insert if the row doesn't exist yet, update if it does.
     """
-    _client().table("user_profiles").upsert(
+    _client(access_token).table("user_profiles").upsert(
         {
             "id":             user_id,
             "resume_text":    resume_text,
@@ -63,12 +68,12 @@ def save_resume(user_id: str, resume_text: str, resume_skills: list[str]) -> Non
     ).execute()
 
 
-def get_resume(user_id: str) -> dict | None:
+def get_resume(user_id: str, access_token: str | None = None) -> dict | None:
     """
     Fetch the saved resume for this user, or None if they haven't saved one yet.
     """
     response = (
-        _client()
+        _client(access_token)
         .table("user_profiles")
         .select("resume_text, resume_skills, updated_at")
         .eq("id", user_id)
@@ -80,10 +85,15 @@ def get_resume(user_id: str) -> dict | None:
 
 # ── Saved searches ────────────────────────────────────────────────────────────
 
-def save_search(user_id: str, job_query: str, location: str = "") -> dict:
+def save_search(
+    user_id: str,
+    job_query: str,
+    location: str = "",
+    access_token: str | None = None,
+) -> dict:
     """Insert a new saved search row and return the created record."""
     response = (
-        _client()
+        _client(access_token)
         .table("saved_searches")
         .insert({"user_id": user_id, "job_query": job_query, "location": location})
         .execute()
@@ -91,10 +101,10 @@ def save_search(user_id: str, job_query: str, location: str = "") -> dict:
     return response.data[0] if response.data else {}
 
 
-def get_searches(user_id: str) -> list[dict]:
+def get_searches(user_id: str, access_token: str | None = None) -> list[dict]:
     """Return all saved searches for this user, newest first."""
     response = (
-        _client()
+        _client(access_token)
         .table("saved_searches")
         .select("id, job_query, location, created_at")
         .eq("user_id", user_id)
@@ -104,16 +114,24 @@ def get_searches(user_id: str) -> list[dict]:
     return response.data or []
 
 
-def delete_search(user_id: str, search_id: str) -> None:
+def delete_search(
+    user_id: str,
+    search_id: str,
+    access_token: str | None = None,
+) -> None:
     """Delete a saved search, ensuring it belongs to this user."""
-    _client().table("saved_searches").delete().eq("id", search_id).eq(
+    _client(access_token).table("saved_searches").delete().eq("id", search_id).eq(
         "user_id", user_id
     ).execute()
 
 
 # ── Saved jobs ────────────────────────────────────────────────────────────────
 
-def save_job(user_id: str, job: dict) -> dict:
+def save_job(
+    user_id: str,
+    job: dict,
+    access_token: str | None = None,
+) -> dict:
     """
     Bookmark a job listing for this user.
 
@@ -130,7 +148,7 @@ def save_job(user_id: str, job: dict) -> dict:
         "score":    int(job.get("score", 0)),
     }
     response = (
-        _client()
+        _client(access_token)
         .table("saved_jobs")
         .upsert(row, on_conflict="user_id,job_id")
         .execute()
@@ -138,10 +156,10 @@ def save_job(user_id: str, job: dict) -> dict:
     return response.data[0] if response.data else {}
 
 
-def get_saved_jobs(user_id: str) -> list[dict]:
+def get_saved_jobs(user_id: str, access_token: str | None = None) -> list[dict]:
     """Return all bookmarked jobs for this user, newest first."""
     response = (
-        _client()
+        _client(access_token)
         .table("saved_jobs")
         .select("id, job_id, title, company, link, location, score, created_at")
         .eq("user_id", user_id)
@@ -151,8 +169,12 @@ def get_saved_jobs(user_id: str) -> list[dict]:
     return response.data or []
 
 
-def delete_saved_job(user_id: str, job_id: str) -> None:
+def delete_saved_job(
+    user_id: str,
+    job_id: str,
+    access_token: str | None = None,
+) -> None:
     """Remove a bookmarked job, ensuring it belongs to this user."""
-    _client().table("saved_jobs").delete().eq("job_id", job_id).eq(
+    _client(access_token).table("saved_jobs").delete().eq("job_id", job_id).eq(
         "user_id", user_id
     ).execute()

@@ -11,3 +11,5 @@ python-jose[cryptography]
 httpx
 cachetools
 slowapi
+fpdf2
+python-docx

@@ -1,6 +1,6 @@
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 try:
     from slowapi import Limiter, _rate_limit_exceeded_handler
     from slowapi.util import get_remote_address
@@ -35,6 +35,11 @@ from src.semantic_matcher import match_skills_semantic
 from src.interview_prep import generate_interview_prep
 from src.assisted_apply import generate_apply_pack
 from src.cache import get_cache_info, clear_job_cache
+from src.resume_exporter import (
+    build_export_filename,
+    export_resume_docx,
+    export_resume_pdf,
+)
 
 app = FastAPI(title="AI Job Matcher API", version="2.0.0")
 
@@ -264,7 +269,7 @@ async def save_resume_endpoint(
     Call this right after /parse-resume succeeds on the frontend.
     """
     skills = json.loads(resume_skills)
-    save_resume(user["sub"], resume_text, skills)
+    save_resume(user["sub"], resume_text, skills, access_token=user.get("_access_token"))
     return {"status": "saved"}
 
 
@@ -274,7 +279,7 @@ async def get_resume_endpoint(user: dict = Depends(get_current_user)):
     Fetch the user's previously saved resume.
     Returns null fields if they haven't saved one yet.
     """
-    data = get_resume(user["sub"])
+    data = get_resume(user["sub"], access_token=user.get("_access_token"))
     if not data:
         return {"resume_text": None, "resume_skills": [], "updated_at": None}
     return data
@@ -289,14 +294,14 @@ async def save_search_endpoint(
     user: dict = Depends(get_current_user),
 ):
     """Save a job search query so the user can re-run it later."""
-    row = save_search(user["sub"], job_query, location)
+    row = save_search(user["sub"], job_query, location, access_token=user.get("_access_token"))
     return row
 
 
 @app.get("/searches")
 async def list_searches_endpoint(user: dict = Depends(get_current_user)):
     """Return all saved searches for the logged-in user, newest first."""
-    return {"searches": get_searches(user["sub"])}
+    return {"searches": get_searches(user["sub"], access_token=user.get("_access_token"))}
 
 
 @app.delete("/searches/{search_id}")
@@ -305,7 +310,7 @@ async def delete_search_endpoint(
     user: dict = Depends(get_current_user),
 ):
     """Delete a saved search (only succeeds if it belongs to this user)."""
-    delete_search(user["sub"], search_id)
+    delete_search(user["sub"], search_id, access_token=user.get("_access_token"))
     return {"status": "deleted"}
 
 
@@ -322,14 +327,14 @@ async def save_job_endpoint(
     including at minimum: job_id, title, company, link, location, score.
     """
     job = json.loads(job_data)
-    row = save_job(user["sub"], job)
+    row = save_job(user["sub"], job, access_token=user.get("_access_token"))
     return row
 
 
 @app.get("/jobs/saved")
 async def list_saved_jobs_endpoint(user: dict = Depends(get_current_user)):
     """Return all bookmarked jobs for the logged-in user, newest first."""
-    return {"jobs": get_saved_jobs(user["sub"])}
+    return {"jobs": get_saved_jobs(user["sub"], access_token=user.get("_access_token"))}
 
 
 @app.delete("/jobs/saved/{job_id}")
@@ -338,7 +343,7 @@ async def delete_saved_job_endpoint(
     user: dict = Depends(get_current_user),
 ):
     """Remove a bookmarked job (only succeeds if it belongs to this user)."""
-    delete_saved_job(user["sub"], job_id)
+    delete_saved_job(user["sub"], job_id, access_token=user.get("_access_token"))
     return {"status": "deleted"}
 
 
@@ -382,14 +387,15 @@ async def add_to_tracker(
     Calling this twice with the same job_id is safe (upsert, no duplicate).
     """
     entry = create_application(
-        user_id    = user["sub"],
-        job_id     = body.job_id,
-        title      = body.title,
-        company    = body.company,
-        link       = body.link,
-        stage      = body.stage,
-        notes      = body.notes,
-        applied_at = body.applied_at,
+        user_id      = user["sub"],
+        job_id       = body.job_id,
+        title        = body.title,
+        company      = body.company,
+        link         = body.link,
+        stage        = body.stage,
+        notes        = body.notes,
+        applied_at   = body.applied_at,
+        access_token = user.get("_access_token"),
     )
     return entry
 
@@ -400,7 +406,7 @@ async def list_tracker(user: dict = Depends(get_current_user)):
     Return all tracker entries for the logged-in user, sorted by most recently
     updated. The frontend groups them by 'stage' for the kanban columns.
     """
-    entries = get_applications(user["sub"])
+    entries = get_applications(user["sub"], access_token=user.get("_access_token"))
     return {"applications": entries}
 
 
@@ -420,7 +426,12 @@ async def update_tracker(
     if not updates:
         return {"detail": "Nothing to update"}
 
-    entry = update_application(user["sub"], application_id, updates)
+    entry = update_application(
+        user["sub"],
+        application_id,
+        updates,
+        access_token=user.get("_access_token"),
+    )
     if not entry:
         raise HTTPException(status_code=404, detail="Application not found")
     return entry
@@ -432,7 +443,7 @@ async def delete_tracker(
     user: dict = Depends(get_current_user),
 ):
     """Remove an entry from the tracker."""
-    delete_application(user["sub"], application_id)
+    delete_application(user["sub"], application_id, access_token=user.get("_access_token"))
     return {"status": "deleted"}
 
 
@@ -528,4 +539,42 @@ async def get_apply_pack(
         link=link,
     )
     return pack
+
+
+# ── Feature 7: Resume Export (PDF & DOCX) ────────────────────────────────────
+
+_EXPORT_MEDIA_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+
+
+@app.post("/export-resume")
+async def export_resume_endpoint(
+    resume_text: str = Form(...),
+    format: str = Form("pdf"),
+    company: str = Form(""),
+    job_title: str = Form(""),
+    user: dict = Depends(get_current_user),
+):
+    """Export tailored or optimized Markdown resume text as ATS-friendly PDF or DOCX."""
+    fmt = format.strip().lower()
+    if fmt not in _EXPORT_MEDIA_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported format. Use 'pdf' or 'docx'.",
+        )
+
+    try:
+        exporter = export_resume_pdf if fmt == "pdf" else export_resume_docx
+        file_bytes = exporter(resume_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    filename = build_export_filename(company=company, job_title=job_title, ext=fmt)
+    return Response(
+        content=file_bytes,
+        media_type=_EXPORT_MEDIA_TYPES[fmt],
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 

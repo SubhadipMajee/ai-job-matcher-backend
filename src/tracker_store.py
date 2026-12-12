@@ -31,6 +31,7 @@ def create_application(
     stage: str = "saved",
     notes: str = "",
     applied_at: str | None = None,
+    access_token: str | None = None,
 ) -> dict:
     """
     Add a job to the tracker.
@@ -51,7 +52,7 @@ def create_application(
         row["applied_at"] = applied_at
 
     response = (
-        _client()
+        _client(access_token)
         .table(_TABLE)
         .upsert(row, on_conflict="user_id,job_id")
         .select(_SELECT)
@@ -60,14 +61,14 @@ def create_application(
     return response.data[0] if response.data else {}
 
 
-def get_applications(user_id: str) -> list[dict]:
+def get_applications(user_id: str, access_token: str | None = None) -> list[dict]:
     """
     Fetch all tracker entries for this user, ordered by most recently updated.
 
     The frontend groups them by 'stage' to render the kanban columns.
     """
     response = (
-        _client()
+        _client(access_token)
         .table(_TABLE)
         .select(_SELECT)
         .eq("user_id", user_id)
@@ -81,6 +82,7 @@ def update_application(
     user_id: str,
     application_id: str,
     updates: dict,
+    access_token: str | None = None,
 ) -> dict:
     """
     Update one or more fields on an existing tracker entry.
@@ -101,7 +103,7 @@ def update_application(
     safe_updates = {k: v for k, v in updates.items() if k in allowed}
 
     response = (
-        _client()
+        _client(access_token)
         .table(_TABLE)
         .update(safe_updates)
         .eq("id", application_id)
@@ -114,10 +116,14 @@ def update_application(
     return response.data[0]
 
 
-def delete_application(user_id: str, application_id: str) -> None:
+def delete_application(
+    user_id: str,
+    application_id: str,
+    access_token: str | None = None,
+) -> None:
     """
     Remove a tracker entry (only if it belongs to this user).
     """
-    _client().table(_TABLE).delete().eq("id", application_id).eq(
+    _client(access_token).table(_TABLE).delete().eq("id", application_id).eq(
         "user_id", user_id
     ).execute()

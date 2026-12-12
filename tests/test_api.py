@@ -3,8 +3,12 @@ Tests for AI Job Matcher backend.
 Covers matching logic, diff engine, cache operations, and protected routes.
 """
 
+import io
 import time
+import zipfile
+import pdfplumber
 import pytest
+from docx import Document
 from fastapi.testclient import TestClient
 from jose import jwt
 from api import app
@@ -174,6 +178,7 @@ def test_endpoint_diff_resume(authed_client):
     ("POST", "/semantic-match", {"data": {"resume_skills": '["Python"]', "job_description": "Python"}}),
     ("POST", "/interview-prep", {"data": {"resume_text": "dev", "job_description": "Python"}}),
     ("POST", "/apply-pack", {"data": {"resume_text": "dev", "job_title": "SWE", "company": "Acme", "job_description": "Python"}}),
+    ("POST", "/export-resume", {"data": {"resume_text": "## Dev", "format": "pdf"}}),
 ])
 def test_all_protected_endpoints_reject_unauthenticated(method, path, kwargs):
     app.dependency_overrides.clear()
@@ -264,3 +269,124 @@ def test_endpoint_digest_without_secret():
     # Should reject with 401 when X-Digest-Secret is missing
     response = client.post("/run-digest")
     assert response.status_code == 401
+
+
+def test_endpoint_export_resume_pdf(authed_client):
+    sample = "## Alex Rivera\nalex@example.com\n\n### Experience\n- Built **FastAPI** services.\n"
+    response = authed_client.post(
+        "/export-resume",
+        data={
+            "resume_text": sample,
+            "format": "pdf",
+            "company": "Acme Corp",
+            "job_title": "Backend Engineer",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert 'filename="Acme_Corp_Backend_Engineer_Resume.pdf"' in response.headers["content-disposition"]
+    assert response.content.startswith(b"%PDF-")
+
+    with pdfplumber.open(io.BytesIO(response.content)) as pdf:
+        extracted = "\n".join(page.extract_text() or "" for page in pdf.pages)
+    assert "Alex Rivera" in extracted
+    assert "FastAPI" in extracted
+
+
+def test_endpoint_export_resume_docx(authed_client):
+    sample = "## Alex Rivera\nalex@example.com\n\n### Skills\nPython, FastAPI\n"
+    response = authed_client.post(
+        "/export-resume",
+        data={"resume_text": sample, "format": "docx"},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    assert 'filename="Tailored_Resume.docx"' in response.headers["content-disposition"]
+
+    with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
+        assert "word/document.xml" in zf.namelist()
+    doc = Document(io.BytesIO(response.content))
+    assert any("Alex Rivera" in p.text for p in doc.paragraphs)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"resume_text": "   ", "format": "pdf"},
+        {"resume_text": "## Alex Rivera", "format": "txt"},
+    ],
+)
+def test_endpoint_export_resume_validation_errors(authed_client, payload):
+    response = authed_client.post("/export-resume", data=payload)
+    assert response.status_code == 400
+
+
+def test_supabase_client_forwards_user_jwt_for_publishable_key(monkeypatch):
+    from src import supabase_client
+
+    captured = {}
+
+    def fake_create_client(url, key, options=None):
+        captured["url"] = url
+        captured["key"] = key
+        captured["options"] = options
+        return "mock-client"
+
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "sb_publishable_test_key")
+    monkeypatch.setattr(supabase_client, "create_client", fake_create_client)
+
+    res = supabase_client._client(access_token="user-jwt-123")
+    assert res == "mock-client"
+    assert captured["options"] is not None
+    assert captured["options"].headers["Authorization"] == "Bearer user-jwt-123"
+
+
+def test_supabase_client_skips_user_jwt_override_for_secret_key(monkeypatch):
+    from src import supabase_client
+
+    captured = {}
+
+    def fake_create_client(url, key, options=None):
+        captured["options"] = options
+        return "mock-client"
+
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "sb_secret_test_key")
+    monkeypatch.setattr(supabase_client, "create_client", fake_create_client)
+
+    res = supabase_client._client(access_token="user-jwt-123")
+    assert res == "mock-client"
+    assert captured["options"] is None
+
+
+def test_endpoint_tracker_passes_access_token(monkeypatch):
+    app.dependency_overrides[get_current_user] = lambda: {
+        "sub": "test-user-123",
+        "email": "test@example.com",
+        "aud": "authenticated",
+        "_access_token": "user-jwt-abc",
+    }
+    captured = {}
+
+    def fake_create_application(**kwargs):
+        captured.update(kwargs)
+        return {"id": "app-1", "job_id": kwargs["job_id"], "stage": kwargs["stage"]}
+
+    monkeypatch.setattr("api.create_application", fake_create_application)
+    try:
+        response = client.post(
+            "/tracker",
+            json={
+                "job_id": "python-dev|acme",
+                "title": "Python Dev",
+                "company": "Acme",
+                "stage": "saved",
+            },
+        )
+        assert response.status_code == 200
+        assert captured["access_token"] == "user-jwt-abc"
+    finally:
+        app.dependency_overrides.clear()

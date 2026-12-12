@@ -115,6 +115,7 @@ def get_current_user(
             algorithms=["ES256", "RS256", "HS256"],
             audience="authenticated",
         )
+        payload["_access_token"] = token
         return payload
 
     except JWTError as exc:
