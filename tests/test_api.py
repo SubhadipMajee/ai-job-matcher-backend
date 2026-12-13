@@ -107,6 +107,21 @@ def test_endpoint_health_public():
     assert response.json() == {"status": "ok"}
 
 
+def test_unhandled_exception_returns_cors_json_500(authed_client, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("api.get_applications", boom)
+    no_raise_client = TestClient(app, raise_server_exceptions=False)
+    response = no_raise_client.get(
+        "/tracker",
+        headers={"Origin": "https://ai-job-matcher-frontend-ten.vercel.app"},
+    )
+    assert response.status_code == 500
+    assert response.headers.get("access-control-allow-origin") == "*"
+    assert "boom" in response.json()["detail"]
+
+
 def test_endpoint_cache_info(authed_client):
     response = authed_client.get("/cache/info")
     assert response.status_code == 200
