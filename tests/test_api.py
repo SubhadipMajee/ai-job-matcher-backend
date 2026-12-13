@@ -192,6 +192,16 @@ def test_parse_resume_rejects_unauthenticated():
     assert response.status_code == 401
 
 
+def test_parse_resume_rejects_scanned_pdf(authed_client, monkeypatch):
+    monkeypatch.setattr("api.extract_text_from_pdf", lambda path: "   ")
+    response = authed_client.post(
+        "/parse-resume",
+        files={"file": ("scanned.pdf", b"%PDF-1.4", "application/pdf")},
+    )
+    assert response.status_code == 422
+    assert "scanned PDF" in response.json()["detail"]
+
+
 def test_expired_and_invalid_tokens_rejected(monkeypatch):
     app.dependency_overrides.clear()
     secret = "test-secret-key"

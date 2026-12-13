@@ -70,6 +70,11 @@ async def parse_resume(
             shutil.copyfileobj(file.file, tmp)
             tmp_path = tmp.name
         text = extract_text_from_pdf(tmp_path)
+        if not text or not text.strip():
+            raise HTTPException(
+                status_code=422,
+                detail="This looks like a scanned PDF. Please upload a text-based PDF.",
+            )
         skills = extract_skills(text, "resume")
         return {"resume_text": text, "resume_skills": skills}
     finally:
