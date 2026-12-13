@@ -1,6 +1,6 @@
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, HTMLResponse
 try:
     from slowapi import Limiter, _rate_limit_exceeded_handler
     from slowapi.util import get_remote_address
@@ -9,7 +9,7 @@ try:
 except ImportError:
     has_slowapi = False
 
-import shutil, os, json, tempfile
+import shutil, os, json, tempfile, re, secrets
 
 from src.resume_parser import extract_text_from_pdf
 from src.job_scraper import fetch_jobs
@@ -17,9 +17,23 @@ from src.skill_extractor import extract_skills, ats_score, skill_roadmap
 from src.matcher import match_skills
 from src.resume_optimizer import optimize_resume, tailor_resume
 from src.email_generator import generate_email
-from src.digest import get_matched_jobs
-from src.supabase_client import get_active_settings, get_sent_job_ids, insert_sent_jobs
-from src.digest_emailer import send_digest_email
+from src.digest import get_matched_jobs, parse_role_queries
+from src.supabase_client import (
+    get_active_settings,
+    get_sent_job_ids,
+    insert_sent_jobs,
+    get_user_digest_settings,
+    upsert_user_digest_settings,
+    delete_user_digest_settings,
+    verify_digest_by_token,
+    unsubscribe_digest_by_token,
+    record_digest_sent,
+)
+from src.digest_emailer import (
+    send_digest_email,
+    send_verification_email,
+    is_email_configured,
+)
 from src.auth import get_current_user
 from src.user_store import (
     save_resume, get_resume,
@@ -47,6 +61,11 @@ if has_slowapi:
     limiter = Limiter(key_func=get_remote_address)
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+def _rate_limit(rule: str):
+    """Apply slowapi rate limit decorator when slowapi is installed."""
+    return limiter.limit(rule) if has_slowapi else (lambda fn: fn)
 
 app.add_middleware(
     CORSMiddleware,
@@ -199,25 +218,258 @@ async def tailor_resume_endpoint(
     return {"tailored_resume": result}
 
 
-# ── Daily digest endpoint ────────────────────────────────────────────────────
+# ── Daily digest endpoints ───────────────────────────────────────────────────
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _normalize_roles(roles: list[str] | str) -> list[str]:
+    if isinstance(roles, str):
+        raw_list = parse_role_queries(roles)
+    else:
+        raw_list = parse_role_queries(",".join(roles or []))
+    return [r.title() if r.islower() or r.isupper() else r for r in raw_list][:5]
+
+
+def _public_digest_payload(row: dict | None, user_email: str = "") -> dict | None:
+    if not row:
+        return None
+    roles = _normalize_roles(row.get("job_query", ""))
+    return {
+        "id": row.get("id"),
+        "email": row.get("email") or user_email,
+        "job_query": row.get("job_query") or "",
+        "roles": roles,
+        "location": row.get("location") or "",
+        "min_score": int(row.get("min_score", 40)),
+        "skills": row.get("skills") or [],
+        "active": row.get("active", True),
+        "verified": row.get("verified", True if "verified" not in row else False),
+        "timezone": row.get("timezone") or "UTC",
+        "delivery_time_utc": row.get("delivery_time_utc") or "07:00",
+        "keyword_only": bool(row.get("keyword_only", False)),
+        "last_sent_at": row.get("last_sent_at"),
+        "last_sent_count": row.get("last_sent_count"),
+        "created_at": row.get("created_at"),
+        "cron_schedule_utc": "07:00",
+        "email_provider_configured": is_email_configured(),
+    }
+
+
+def _build_backend_url(request: Request, path: str, token: str) -> str:
+    base = str(request.base_url).rstrip("/")
+    return f"{base}{path}?token={token}"
+
+
+@app.get("/digest")
+async def get_digest_preferences(user: dict = Depends(get_current_user)):
+    """Fetch saved digest preferences for the authenticated user."""
+    user_email = user.get("email") or ""
+    row = get_user_digest_settings(user_email, access_token=user.get("_access_token"))
+    return {
+        "setting": _public_digest_payload(row, user_email=user_email),
+        "cron_schedule_utc": "07:00",
+        "email_provider_configured": is_email_configured(),
+    }
+
+
+@app.post("/digest")
+@_rate_limit("10/minute")
+async def save_digest_preferences(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Save digest preferences with validation, rate limiting, and double opt-in."""
+    body = await request.json()
+    email = (body.get("email") or user.get("email") or "").strip()
+    if not _EMAIL_RE.match(email):
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    roles = _normalize_roles(body.get("roles") or body.get("job_query") or [])
+    if not roles:
+        raise HTTPException(status_code=400, detail="Enter at least one target role (up to 5).")
+
+    skills = body.get("skills") or []
+    keyword_only = bool(body.get("keyword_only", False))
+    if not skills and not keyword_only:
+        raise HTTPException(
+            status_code=400,
+            detail="Upload a resume in Job Matcher or enable keyword-only mode.",
+        )
+
+    min_score = max(0, min(100, int(body.get("min_score", 40))))
+    location = " ".join(str(body.get("location") or "").strip().split())
+    active = bool(body.get("active", True))
+    timezone_name = str(body.get("timezone") or "UTC").strip() or "UTC"
+    delivery_time_utc = "07:00"  # Fixed by GitHub Actions cron (0 7 * * *)
+
+    lookup_email = user.get("email") or email
+    existing = get_user_digest_settings(lookup_email, access_token=user.get("_access_token"))
+    if not existing and lookup_email != email:
+        existing = get_user_digest_settings(email, access_token=user.get("_access_token"))
+
+    email_changed = not existing or (existing.get("email", "").lower() != email.lower())
+    already_verified = bool(existing.get("verified")) if existing else False
+
+    payload = {
+        "email": email,
+        "job_query": ", ".join(roles),
+        "location": location,
+        "min_score": min_score,
+        "skills": skills,
+        "active": active,
+        "timezone": timezone_name,
+        "delivery_time_utc": delivery_time_utc,
+        "keyword_only": keyword_only,
+        "unsubscribe_token": (existing or {}).get("unsubscribe_token") or secrets.token_urlsafe(24),
+    }
+
+    verification_token = None
+    if email_changed or not already_verified:
+        verification_token = secrets.token_urlsafe(24)
+        payload["verified"] = False
+        payload["verification_token"] = verification_token
+
+    saved, migration_needed = upsert_user_digest_settings(
+        lookup_email=existing.get("email") if existing else lookup_email,
+        payload=payload,
+        access_token=user.get("_access_token"),
+    )
+
+    verification_email_sent = False
+    verification_warning = None
+    if verification_token:
+        verify_url = _build_backend_url(request, "/digest/verify", verification_token)
+        try:
+            send_verification_email(email, verify_url)
+            verification_email_sent = True
+        except Exception as exc:
+            verification_warning = str(exc)
+
+    return {
+        "setting": _public_digest_payload({**payload, **saved}, user_email=email),
+        "verification_email_sent": verification_email_sent,
+        "verification_warning": verification_warning,
+        "schema_migration_needed": migration_needed,
+    }
+
+
+@app.post("/digest/resend-verification")
+@_rate_limit("3/minute")
+async def resend_digest_verification(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Resend double opt-in verification email."""
+    user_email = user.get("email") or ""
+    row = get_user_digest_settings(user_email, access_token=user.get("_access_token"))
+    if not row:
+        raise HTTPException(status_code=404, detail="Save your digest preferences first.")
+
+    token = secrets.token_urlsafe(24)
+    saved, migration_needed = upsert_user_digest_settings(
+        lookup_email=row["email"],
+        payload={"verified": False, "verification_token": token},
+        access_token=user.get("_access_token"),
+    )
+    verify_url = _build_backend_url(request, "/digest/verify", token)
+    try:
+        send_verification_email(row["email"], verify_url)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Could not send verification email: {exc}")
+
+    return {
+        "status": "sent",
+        "setting": _public_digest_payload(saved, user_email=row["email"]),
+        "schema_migration_needed": migration_needed,
+    }
+
+
+@app.post("/digest/test")
+@_rate_limit("3/minute")
+async def send_test_digest(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Send a sample digest email to the verified recipient."""
+    user_email = user.get("email") or ""
+    row = get_user_digest_settings(user_email, access_token=user.get("_access_token"))
+    if not row:
+        raise HTTPException(status_code=404, detail="Save your digest preferences before sending a test email.")
+    if "verified" in row and not row.get("verified"):
+        raise HTTPException(status_code=400, detail="Verify your email address before sending a test email.")
+
+    roles = _normalize_roles(row.get("job_query", ""))
+    sample_role = roles[0] if roles else "Full Stack Developer"
+    sample_location = row.get("location") or "Remote"
+    sample_jobs = [
+        {
+            "title": f"{sample_role} (Sample Digest Match)",
+            "company": "Job Search OS Demo",
+            "location": sample_location,
+            "score": max(int(row.get("min_score", 40)), 82),
+            "link": "https://ai-job-matcher-frontend-ten.vercel.app",
+        }
+    ]
+    unsub_token = row.get("unsubscribe_token") or ""
+    unsub_url = _build_backend_url(request, "/digest/unsubscribe", unsub_token) if unsub_token else ""
+    try:
+        send_digest_email(row["email"], sample_jobs, unsubscribe_url=unsub_url, is_test=True)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Test email failed: {exc}")
+
+    return {"status": "sent", "email": row["email"]}
+
+
+@app.delete("/digest")
+async def delete_digest(user: dict = Depends(get_current_user)):
+    """Delete the user's digest preferences and email history."""
+    user_email = user.get("email") or ""
+    delete_user_digest_settings(user_email, access_token=user.get("_access_token"))
+    return {"status": "deleted"}
+
+
+@app.get("/digest/verify", response_class=HTMLResponse)
+async def verify_digest_email_endpoint(token: str = ""):
+    """One-click email verification link handler."""
+    if not token:
+        return HTMLResponse("<h1>Invalid verification link</h1>", status_code=400)
+    updated = verify_digest_by_token(token)
+    if not updated:
+        return HTMLResponse(
+            "<h1>Verification link expired or invalid</h1><p>Please request a new verification email from Daily Digest.</p>",
+            status_code=400,
+        )
+    return HTMLResponse(
+        "<html><body style='font-family:sans-serif;background:#080C14;color:#f8fafc;padding:40px;text-align:center;'>"
+        "<h1 style='color:#10b981;'>Email Verified</h1>"
+        "<p>Your Daily Job Digest is now confirmed.</p>"
+        "<p><a href='https://ai-job-matcher-frontend-ten.vercel.app' style='color:#fbbf24;'>Return to Job Search OS</a></p>"
+        "</body></html>"
+    )
+
+
+@app.get("/digest/unsubscribe", response_class=HTMLResponse)
+async def unsubscribe_digest_endpoint(token: str = ""):
+    """One-click unsubscribe link handler."""
+    if not token:
+        return HTMLResponse("<h1>Invalid unsubscribe link</h1>", status_code=400)
+    updated = unsubscribe_digest_by_token(token)
+    if not updated:
+        return HTMLResponse("<h1>Unsubscribe link not found</h1>", status_code=404)
+    return HTMLResponse(
+        "<html><body style='font-family:sans-serif;background:#080C14;color:#f8fafc;padding:40px;text-align:center;'>"
+        "<h1 style='color:#fbbf24;'>Unsubscribed</h1>"
+        "<p>You have been unsubscribed from Daily Job Digest emails.</p>"
+        "<p><a href='https://ai-job-matcher-frontend-ten.vercel.app' style='color:#fbbf24;'>Manage preferences in Job Search OS</a></p>"
+        "</body></html>"
+    )
+
 
 @app.post("/run-digest")
-async def run_digest(x_digest_secret: str = Header(default="")):
+async def run_digest(request: Request, x_digest_secret: str = Header(default="")):
     """
-    Protected endpoint called daily by GitHub Actions.
-
-    Auth: compare the X-Digest-Secret header against the DIGEST_SECRET
-    environment variable.  Returns 401 if they don't match.
-
-    For each active digest_settings row it:
-      1. Calls get_matched_jobs() using the stored skills & query
-      2. Filters out job_ids already recorded in sent_jobs
-      3. Sends the email via Resend (only if new jobs exist)
-      4. Records the newly sent job_ids in sent_jobs
-      5. Catches any per-setting exception so one bad row never
-         stops the rest from being processed.
-
-    Returns a JSON summary: { settings_processed, emails_sent, errors }
+    Protected endpoint called daily by GitHub Actions at 07:00 UTC.
     """
     expected_secret = os.getenv("DIGEST_SECRET", "")
     if not expected_secret or x_digest_secret != expected_secret:
@@ -229,29 +481,31 @@ async def run_digest(x_digest_secret: str = Header(default="")):
 
     for setting in settings:
         sid = setting["id"]
+        if "verified" in setting and not setting.get("verified"):
+            continue
         try:
-            # 1. Fetch and score jobs for this user's query + skills
             all_matches = get_matched_jobs(
-                skills      = setting.get("skills") or [],
-                job_query   = setting.get("job_query", ""),
-                location    = setting.get("location", ""),
-                min_score   = setting.get("min_score", 0),
+                skills       = setting.get("skills") or [],
+                job_query    = setting.get("job_query", ""),
+                location     = setting.get("location", ""),
+                min_score    = setting.get("min_score", 0),
+                keyword_only = bool(setting.get("keyword_only", False)),
             )
 
-            # 2. Filter out jobs already emailed to this user
             already_sent = get_sent_job_ids(sid)
             new_matches  = [j for j in all_matches if j["job_id"] not in already_sent]
+            unsub_token  = setting.get("unsubscribe_token") or ""
+            unsub_url    = _build_backend_url(request, "/digest/unsubscribe", unsub_token) if unsub_token else ""
 
-            # 3. Send the email (no-op if new_matches is empty)
-            sent = send_digest_email(setting["email"], new_matches)
+            sent = send_digest_email(setting["email"], new_matches, unsubscribe_url=unsub_url)
 
-            # 4. Record the newly sent jobs
             if sent:
-                insert_sent_jobs(sid, [j["job_id"] for j in new_matches[:10]])
+                sent_batch = new_matches[:10]
+                insert_sent_jobs(sid, [j["job_id"] for j in sent_batch])
+                record_digest_sent(sid, len(sent_batch))
                 emails_sent += 1
 
         except Exception as exc:
-            # Log the error but continue processing the next setting
             errors.append({"settings_id": sid, "error": str(exc)})
 
     return JSONResponse({

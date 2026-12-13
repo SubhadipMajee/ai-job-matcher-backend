@@ -415,3 +415,135 @@ def test_endpoint_tracker_passes_access_token(monkeypatch):
         assert captured["access_token"] == "user-jwt-abc"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_digest_preferences_validation_and_double_opt_in(authed_client, monkeypatch):
+    monkeypatch.setattr("api.get_user_digest_settings", lambda email, access_token=None: None)
+
+    # Reject invalid email
+    r_bad_email = authed_client.post(
+        "/digest",
+        json={"email": "not-an-email", "roles": ["Full Stack Developer"], "skills": ["Python"]},
+    )
+    assert r_bad_email.status_code == 400
+
+    # Reject missing skills when keyword_only is False
+    r_no_skills = authed_client.post(
+        "/digest",
+        json={"email": "test@example.com", "roles": ["Full Stack Developer"], "skills": [], "keyword_only": False},
+    )
+    assert r_no_skills.status_code == 400
+
+    # Valid save with keyword_only=True sends verification email and normalizes roles
+    captured_upsert = {}
+    captured_verify = {}
+
+    def fake_upsert(lookup_email, payload, access_token=None):
+        captured_upsert.update(payload)
+        return ({**payload, "id": "dig-1"}, False)
+
+    def fake_send_verify(to_email, verify_url):
+        captured_verify["to"] = to_email
+        captured_verify["url"] = verify_url
+        return True
+
+    monkeypatch.setattr("api.upsert_user_digest_settings", fake_upsert)
+    monkeypatch.setattr("api.send_verification_email", fake_send_verify)
+
+    r_ok = authed_client.post(
+        "/digest",
+        json={
+            "email": "test@example.com",
+            "roles": ["  full stack developer ", "FULL STACK DEVELOPER", "backend engineer"],
+            "location": "Remote",
+            "min_score": 40,
+            "skills": [],
+            "keyword_only": True,
+            "timezone": "Asia/Kolkata",
+        },
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["verification_email_sent"] is True
+    assert body["setting"]["verified"] is False
+    assert body["setting"]["roles"] == ["Full Stack Developer", "Backend Engineer"]
+    assert captured_upsert["delivery_time_utc"] == "07:00"
+    assert "/digest/verify?token=" in captured_verify["url"]
+
+
+def test_digest_test_requires_verified_and_sends(authed_client, monkeypatch):
+    monkeypatch.setattr(
+        "api.get_user_digest_settings",
+        lambda email, access_token=None: {"id": "d1", "email": "test@example.com", "verified": False},
+    )
+    r_unverified = authed_client.post("/digest/test")
+    assert r_unverified.status_code == 400
+
+    sent_payload = {}
+    monkeypatch.setattr(
+        "api.get_user_digest_settings",
+        lambda email, access_token=None: {
+            "id": "d1",
+            "email": "test@example.com",
+            "job_query": "Backend Engineer",
+            "location": "Remote",
+            "min_score": 40,
+            "verified": True,
+            "unsubscribe_token": "unsub-123",
+        },
+    )
+    monkeypatch.setattr(
+        "api.send_digest_email",
+        lambda to_email, jobs, unsubscribe_url="", is_test=False: sent_payload.update(
+            {"to": to_email, "jobs": jobs, "unsub": unsubscribe_url, "is_test": is_test}
+        ) or True,
+    )
+    r_ok = authed_client.post("/digest/test")
+    assert r_ok.status_code == 200
+    assert sent_payload["is_test"] is True
+    assert "token=unsub-123" in sent_payload["unsub"]
+
+
+def test_digest_verify_unsubscribe_and_delete(authed_client, monkeypatch):
+    monkeypatch.setattr("api.verify_digest_by_token", lambda tok: {"id": "d1"} if tok == "good" else None)
+    assert client.get("/digest/verify?token=good").status_code == 200
+    assert client.get("/digest/verify?token=bad").status_code == 400
+
+    monkeypatch.setattr("api.unsubscribe_digest_by_token", lambda tok: {"id": "d1"} if tok == "u1" else None)
+    assert client.get("/digest/unsubscribe?token=u1").status_code == 200
+    assert client.get("/digest/unsubscribe?token=nope").status_code == 404
+
+    deleted = {}
+    monkeypatch.setattr(
+        "api.delete_user_digest_settings",
+        lambda email, access_token=None: deleted.setdefault("email", email),
+    )
+    r_del = authed_client.delete("/digest")
+    assert r_del.status_code == 200
+    assert deleted["email"] == "test@example.com"
+
+
+def test_digest_keyword_only_matching(monkeypatch):
+    from src.digest import get_matched_jobs
+
+    monkeypatch.setattr(
+        "src.digest.fetch_jobs",
+        lambda role, location="", num_results=10: [
+            {
+                "title": "Senior Backend Engineer",
+                "company": "Acme",
+                "description": "Looking for a Backend Engineer building Python APIs.",
+                "link": "https://example.com/1",
+                "location": "Remote",
+            }
+        ],
+    )
+    matches = get_matched_jobs(
+        skills=[],
+        job_query="Backend Engineer",
+        location="Remote",
+        min_score=50,
+        keyword_only=True,
+    )
+    assert len(matches) == 1
+    assert matches[0]["score"] == 100
