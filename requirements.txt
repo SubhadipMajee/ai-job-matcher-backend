@@ -13,3 +13,4 @@ cachetools
 slowapi
 fpdf2
 python-docx
+sentry-sdk[fastapi]

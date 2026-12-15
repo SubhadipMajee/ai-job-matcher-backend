@@ -27,7 +27,8 @@ def make_job_cache_key(
     job_type: str = "",
     company_type: str = "",
     experience_level: str = "",
-    num_results: int = 10
+    num_results: int = 10,
+    page: int = 1,
 ) -> tuple:
     """Build a deterministic cache key tuple."""
     return (
@@ -37,6 +38,7 @@ def make_job_cache_key(
         company_type.strip().lower(),
         experience_level.strip().lower(),
         num_results,
+        max(1, int(page)),
     )
 
 

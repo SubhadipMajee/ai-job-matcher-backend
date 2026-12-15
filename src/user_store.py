@@ -42,7 +42,8 @@ for the digest worker.  These user_store functions receive the user_id from
 the verified JWT, so they are safe even with RLS disabled.
 """
 
-from src.supabase_client import _client
+from src.supabase_client import _client, _is_service_role_key, delete_user_digest_settings
+import os
 
 
 # ── Resume ───────────────────────────────────────────────────────────────────
@@ -178,3 +179,112 @@ def delete_saved_job(
     _client(access_token).table("saved_jobs").delete().eq("job_id", job_id).eq(
         "user_id", user_id
     ).execute()
+
+
+def delete_resume(user_id: str, access_token: str | None = None) -> None:
+    """Erase the stored resume text and skills for this user (DPDP compliance)."""
+    _client(access_token).table("user_profiles").delete().eq("id", user_id).execute()
+
+
+def create_job_report(
+    user_id: str,
+    job_id: str,
+    title: str,
+    company: str,
+    link: str = "",
+    reason: str = "other",
+    details: str = "",
+    access_token: str | None = None,
+) -> dict:
+    """Record a user report for a fake, expired, or broken job posting."""
+    row = {
+        "user_id": user_id,
+        "job_id": job_id,
+        "title": title,
+        "company": company,
+        "link": link,
+        "reason": reason,
+        "details": details,
+    }
+    response = (
+        _client(access_token)
+        .table("job_reports")
+        .upsert(row, on_conflict="user_id,job_id")
+        .execute()
+    )
+    return response.data[0] if response.data else row
+
+
+def get_user_reported_job_ids(user_id: str, access_token: str | None = None) -> set[str]:
+    """Return job_ids reported by this user; gracefully returns empty set if table is absent."""
+    try:
+        response = (
+            _client(access_token)
+            .table("job_reports")
+            .select("job_id")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return {row["job_id"] for row in (response.data or []) if row.get("job_id")}
+    except Exception:
+        return set()
+
+
+def create_feedback(
+    user_id: str,
+    email: str,
+    category: str,
+    message: str,
+    access_token: str | None = None,
+) -> dict:
+    """Store user feedback/support inquiry in Supabase when table exists."""
+    row = {
+        "user_id": user_id,
+        "email": email,
+        "category": category,
+        "message": message,
+    }
+    response = _client(access_token).table("user_feedback").insert(row).execute()
+    return response.data[0] if response.data else row
+
+
+def delete_user_account_data(
+    user_id: str,
+    user_email: str = "",
+    access_token: str | None = None,
+) -> dict:
+    """
+    Erase all user-owned rows across tables (DPDP right to erasure) and delete
+    the Supabase Auth user when a service_role key is configured.
+    """
+    client = _client(access_token)
+    for table, col in [
+        ("saved_jobs", "user_id"),
+        ("saved_searches", "user_id"),
+        ("applications", "user_id"),
+        ("user_profiles", "id"),
+    ]:
+        client.table(table).delete().eq(col, user_id).execute()
+
+    for optional_table in ("job_reports", "user_feedback"):
+        try:
+            client.table(optional_table).delete().eq("user_id", user_id).execute()
+        except Exception:
+            pass
+
+    if user_email:
+        try:
+            delete_user_digest_settings(user_email, access_token=access_token)
+        except Exception:
+            pass
+
+    auth_user_deleted = False
+    service_key = os.getenv("SUPABASE_SERVICE_KEY", "")
+    if _is_service_role_key(service_key):
+        try:
+            _client().auth.admin.delete_user(user_id)
+            auth_user_deleted = True
+        except Exception:
+            auth_user_deleted = False
+
+    return {"data_deleted": True, "auth_user_deleted": auth_user_deleted}

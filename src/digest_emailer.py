@@ -175,3 +175,29 @@ def send_verification_email(to_email: str, verify_url: str) -> bool:
         "html": body,
     })
     return True
+
+
+def send_feedback_email(user_email: str, category: str, message: str) -> bool:
+    """Forward user feedback to SUPPORT_EMAIL when Resend and SUPPORT_EMAIL are configured."""
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    support_email = os.getenv("SUPPORT_EMAIL", "").strip()
+    if not api_key or not support_email:
+        return False
+
+    resend.api_key = api_key
+    from_email = os.getenv("FROM_EMAIL", "digest@resend.dev")
+    safe_user = html.escape(user_email or "anonymous")
+    safe_cat = html.escape(category or "general")
+    safe_msg = html.escape(message or "").replace("\n", "<br>")
+
+    resend.Emails.send({
+        "from": from_email,
+        "to": [support_email],
+        "subject": f"[Job Search OS Feedback] {category}",
+        "html": (
+            f"<p><strong>From:</strong> {safe_user}</p>"
+            f"<p><strong>Category:</strong> {safe_cat}</p>"
+            f"<p><strong>Message:</strong></p><p>{safe_msg}</p>"
+        ),
+    })
+    return True

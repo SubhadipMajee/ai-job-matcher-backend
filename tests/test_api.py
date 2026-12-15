@@ -112,14 +112,23 @@ def test_unhandled_exception_returns_cors_json_500(authed_client, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr("api.get_applications", boom)
+    monkeypatch.setattr("api.DEBUG", False)
     no_raise_client = TestClient(app, raise_server_exceptions=False)
     response = no_raise_client.get(
         "/tracker",
         headers={"Origin": "https://ai-job-matcher-frontend-ten.vercel.app"},
     )
     assert response.status_code == 500
-    assert response.headers.get("access-control-allow-origin") == "*"
-    assert "boom" in response.json()["detail"]
+    assert response.headers.get("access-control-allow-origin") == "https://ai-job-matcher-frontend-ten.vercel.app"
+    assert "boom" not in response.json()["detail"]
+    assert "Internal server error" in response.json()["detail"]
+
+    evil_response = no_raise_client.get(
+        "/tracker",
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert evil_response.status_code == 500
+    assert "access-control-allow-origin" not in evil_response.headers
 
 
 def test_endpoint_cache_info(authed_client):
@@ -547,3 +556,144 @@ def test_digest_keyword_only_matching(monkeypatch):
     )
     assert len(matches) == 1
     assert matches[0]["score"] == 100
+
+
+def test_parse_resume_validation_guards(authed_client):
+    r_type = authed_client.post(
+        "/parse-resume",
+        files={"file": ("malware.exe", b"MZ\x90\x00", "application/octet-stream")},
+    )
+    assert r_type.status_code == 400
+
+    r_sig = authed_client.post(
+        "/parse-resume",
+        files={"file": ("fake.pdf", b"not-a-pdf-header", "application/pdf")},
+    )
+    assert r_sig.status_code == 400
+
+    oversized = b"%PDF-" + (b"0" * (5 * 1024 * 1024 + 32))
+    r_big = authed_client.post(
+        "/parse-resume",
+        files={"file": ("big.pdf", oversized, "application/pdf")},
+    )
+    assert r_big.status_code == 413
+
+
+def test_cache_clear_requires_admin_secret(authed_client, monkeypatch):
+    monkeypatch.setenv("ADMIN_SECRET", "top-secret-123")
+    r_forbidden = authed_client.post("/cache/clear")
+    assert r_forbidden.status_code == 403
+
+    r_ok = authed_client.post("/cache/clear", headers={"X-Admin-Secret": "top-secret-123"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "cache cleared"
+
+
+def test_job_scraper_dedup_expiration_and_link_validation(monkeypatch):
+    import datetime
+    from src import job_scraper
+
+    clear_job_cache()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    fresh_iso = (now - datetime.timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    stale_iso = (now - datetime.timedelta(days=45)).isoformat().replace("+00:00", "Z")
+    expired_iso = (now - datetime.timedelta(days=1)).isoformat().replace("+00:00", "Z")
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "data": [
+                    {
+                        "job_id": "j1",
+                        "job_title": "Backend Engineer",
+                        "employer_name": "Acme",
+                        "job_description": "Python FastAPI",
+                        "job_apply_link": "https://acme.example.com/jobs/1",
+                        "job_posted_at_datetime_utc": fresh_iso,
+                    },
+                    {
+                        "job_id": "j1-dup",
+                        "job_title": "Backend Engineer",
+                        "employer_name": "Acme",
+                        "job_description": "Duplicate listing",
+                        "job_apply_link": "https://acme.example.com/jobs/1-dup",
+                        "job_posted_at_datetime_utc": fresh_iso,
+                    },
+                    {
+                        "job_id": "j-expired",
+                        "job_title": "Old Role",
+                        "employer_name": "Beta",
+                        "job_description": "Python",
+                        "job_apply_link": "https://beta.example.com/jobs/2",
+                        "job_posted_at_datetime_utc": fresh_iso,
+                        "job_offer_expiration_datetime_utc": expired_iso,
+                    },
+                    {
+                        "job_id": "j-stale",
+                        "job_title": "Stale Role",
+                        "employer_name": "Gamma",
+                        "job_description": "Python",
+                        "job_apply_link": "https://gamma.example.com/jobs/3",
+                        "job_posted_at_datetime_utc": stale_iso,
+                    },
+                    {
+                        "job_id": "j-badlink",
+                        "job_title": "No Link Engineer",
+                        "employer_name": "Delta",
+                        "job_description": "Python",
+                        "job_apply_link": "#",
+                        "job_posted_at_datetime_utc": fresh_iso,
+                    },
+                ]
+            }
+
+    monkeypatch.setenv("JSEARCH_API_KEY", "test-key")
+    monkeypatch.setattr(job_scraper.requests, "get", lambda *a, **kw: FakeResp())
+
+    jobs = job_scraper.fetch_jobs("Backend Engineer", location="Remote", resume_skills=["Python"])
+    assert len(jobs) == 2
+    by_id = {j["job_id"]: j for j in jobs}
+    assert "j1" in by_id and by_id["j1"]["has_valid_link"] is True
+    assert "j-badlink" in by_id and by_id["j-badlink"]["has_valid_link"] is False
+    assert by_id["j-badlink"]["link"] == ""
+
+
+def test_job_report_feedback_and_dpdp_delete_routes(authed_client, monkeypatch):
+    monkeypatch.setattr("api.create_job_report", lambda **kw: kw)
+    r_bad = authed_client.post(
+        "/jobs/report",
+        json={"job_id": "j1", "title": "Dev", "company": "Acme", "reason": "invalid_reason"},
+    )
+    assert r_bad.status_code == 400
+
+    r_rep = authed_client.post(
+        "/jobs/report",
+        json={"job_id": "j1", "title": "Dev", "company": "Acme", "reason": "scam_or_fake"},
+    )
+    assert r_rep.status_code == 200
+    assert r_rep.json()["status"] == "reported"
+
+    monkeypatch.setattr("api.create_feedback", lambda **kw: kw)
+    monkeypatch.setattr("api.send_feedback_email", lambda *a, **kw: False)
+    r_fb_short = authed_client.post("/feedback", json={"category": "bug", "message": "hi"})
+    assert r_fb_short.status_code == 400
+
+    r_fb_ok = authed_client.post(
+        "/feedback",
+        json={"category": "bug", "message": "Filters look great on mobile."},
+    )
+    assert r_fb_ok.status_code == 200
+    assert r_fb_ok.json()["status"] == "received"
+
+    monkeypatch.setattr("api.delete_resume", lambda *a, **kw: None)
+    assert authed_client.delete("/resume").status_code == 200
+
+    monkeypatch.setattr(
+        "api.delete_user_account_data",
+        lambda *a, **kw: {"data_deleted": True, "auth_user_deleted": True},
+    )
+    r_acc = authed_client.delete("/account")
+    assert r_acc.status_code == 200
+    assert r_acc.json()["data_deleted"] is True

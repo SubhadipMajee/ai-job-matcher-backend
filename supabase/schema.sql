@@ -1,0 +1,131 @@
+-- Supabase Schema, Indexes, and RLS Policies for AI Career Co-Pilot (Job Search OS)
+-- Run in Supabase SQL Editor for staging & production environments.
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. User Profiles (cloud-synced resume)
+CREATE TABLE IF NOT EXISTS user_profiles (
+  id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  resume_text text,
+  resume_skills text[] DEFAULT '{}',
+  updated_at timestamptz DEFAULT now()
+);
+
+-- 2. Saved Searches
+CREATE TABLE IF NOT EXISTS saved_searches (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  job_query text NOT NULL,
+  location text DEFAULT '',
+  created_at timestamptz DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_saved_searches_user_created ON saved_searches (user_id, created_at DESC);
+
+-- 3. Saved Jobs
+CREATE TABLE IF NOT EXISTS saved_jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  job_id text NOT NULL,
+  title text,
+  company text,
+  link text,
+  location text,
+  score int DEFAULT 0,
+  created_at timestamptz DEFAULT now(),
+  UNIQUE (user_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_saved_jobs_user_created ON saved_jobs (user_id, created_at DESC);
+
+-- 4. Application Kanban Tracker
+CREATE TABLE IF NOT EXISTS applications (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  job_id text NOT NULL,
+  title text NOT NULL,
+  company text NOT NULL,
+  link text DEFAULT '',
+  stage text NOT NULL DEFAULT 'saved',
+  notes text DEFAULT '',
+  applied_at text,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now(),
+  UNIQUE (user_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_applications_user_updated ON applications (user_id, updated_at DESC);
+
+-- 5. Daily Digest Settings & Sent History
+CREATE TABLE IF NOT EXISTS digest_settings (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email text NOT NULL UNIQUE,
+  job_query text NOT NULL,
+  location text DEFAULT '',
+  min_score int DEFAULT 40,
+  skills text[] DEFAULT '{}',
+  active boolean DEFAULT true,
+  verified boolean DEFAULT false,
+  verification_token text,
+  unsubscribe_token text,
+  timezone text DEFAULT 'UTC',
+  delivery_time_utc text DEFAULT '07:00',
+  keyword_only boolean DEFAULT false,
+  last_sent_at timestamptz,
+  last_sent_count int,
+  created_at timestamptz DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_digest_settings_active ON digest_settings (active) WHERE active = true;
+CREATE INDEX IF NOT EXISTS idx_digest_settings_verify_tok ON digest_settings (verification_token) WHERE verification_token IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_digest_settings_unsub_tok ON digest_settings (unsubscribe_token) WHERE unsubscribe_token IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS sent_jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  settings_id uuid NOT NULL REFERENCES digest_settings(id) ON DELETE CASCADE,
+  job_id text NOT NULL,
+  sent_at timestamptz DEFAULT now(),
+  UNIQUE (settings_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sent_jobs_settings ON sent_jobs (settings_id);
+
+-- 6. Job Scam / Broken Link Reports
+CREATE TABLE IF NOT EXISTS job_reports (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  job_id text NOT NULL,
+  title text,
+  company text,
+  link text,
+  reason text NOT NULL,
+  details text DEFAULT '',
+  created_at timestamptz DEFAULT now(),
+  UNIQUE (user_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_job_reports_job_id ON job_reports (job_id);
+
+-- 7. User Feedback & Support
+CREATE TABLE IF NOT EXISTS user_feedback (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  email text,
+  category text NOT NULL DEFAULT 'other',
+  message text NOT NULL,
+  created_at timestamptz DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_user_feedback_created ON user_feedback (created_at DESC);
+
+-- Enable Row Level Security (RLS)
+ALTER TABLE user_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE saved_searches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE saved_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE applications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE digest_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sent_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE job_reports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_feedback ENABLE ROW LEVEL SECURITY;
+
+-- Policies (own rows)
+CREATE POLICY "own_profile" ON user_profiles FOR ALL USING (id = auth.uid()) WITH CHECK (id = auth.uid());
+CREATE POLICY "own_searches" ON saved_searches FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_saved_jobs" ON saved_jobs FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_applications" ON applications FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_job_reports" ON job_reports FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_feedback" ON user_feedback FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_digest" ON digest_settings FOR ALL USING (email = auth.jwt() ->> 'email') WITH CHECK (email = auth.jwt() ->> 'email');

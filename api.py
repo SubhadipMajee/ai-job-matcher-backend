@@ -9,10 +9,15 @@ try:
 except ImportError:
     has_slowapi = False
 
-import shutil, os, json, tempfile, re, secrets
+import shutil, os, json, tempfile, re, secrets, logging, uuid, html
+
+try:
+    import sentry_sdk
+except ImportError:
+    sentry_sdk = None
 
 from src.resume_parser import extract_text_from_pdf
-from src.job_scraper import fetch_jobs
+from src.job_scraper import fetch_jobs, JobFetchError
 from src.skill_extractor import extract_skills, ats_score, skill_roadmap
 from src.matcher import match_skills
 from src.resume_optimizer import optimize_resume, tailor_resume
@@ -32,13 +37,16 @@ from src.supabase_client import (
 from src.digest_emailer import (
     send_digest_email,
     send_verification_email,
+    send_feedback_email,
     is_email_configured,
 )
 from src.auth import get_current_user
 from src.user_store import (
-    save_resume, get_resume,
+    save_resume, get_resume, delete_resume,
     save_search, get_searches, delete_search,
     save_job, get_saved_jobs, delete_saved_job,
+    create_job_report, get_user_reported_job_ids,
+    create_feedback, delete_user_account_data,
 )
 from src.tracker_store import (
     create_application, get_applications,
@@ -55,7 +63,37 @@ from src.resume_exporter import (
     export_resume_pdf,
 )
 
-app = FastAPI(title="AI Job Matcher API", version="2.0.0")
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("job_matcher.api")
+
+DEBUG = os.getenv("DEBUG", "false").lower() == "true"
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://ai-job-matcher-frontend-ten.vercel.app").strip().rstrip("/")
+_DEFAULT_ORIGINS = f"{FRONTEND_URL},http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173"
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("ALLOWED_ORIGINS", _DEFAULT_ORIGINS).split(",")
+    if origin.strip()
+]
+
+_SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
+if _SENTRY_DSN and sentry_sdk is not None:
+    sentry_sdk.init(
+        dsn=_SENTRY_DSN,
+        environment=os.getenv("ENVIRONMENT", "production"),
+        traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1")),
+    )
+
+MAX_RESUME_BYTES = 5 * 1024 * 1024  # 5 MB
+
+app = FastAPI(
+    title="AI Job Matcher API",
+    version="2.0.0",
+    docs_url="/docs" if DEBUG else None,
+    redoc_url="/redoc" if DEBUG else None,
+)
 
 if has_slowapi:
     limiter = Limiter(key_func=get_remote_address)
@@ -69,35 +107,68 @@ def _rate_limit(rule: str):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Digest-Secret", "X-Admin-Secret"],
 )
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    """Ensure unhandled 500 errors still include CORS headers and structured JSON."""
-    return JSONResponse(
-        status_code=500,
-        content={"detail": f"Internal server error: {type(exc).__name__}: {exc}"},
-        headers={"Access-Control-Allow-Origin": "*"},
+    """Log unhandled errors safely and return CORS-compliant JSON without leaking stack details in prod."""
+    error_id = uuid.uuid4().hex[:8]
+    logger.exception("Unhandled error [%s] on %s %s", error_id, request.method, request.url.path)
+    if _SENTRY_DSN and sentry_sdk is not None:
+        sentry_sdk.capture_exception(exc)
+
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    headers = {"Access-Control-Allow-Origin": origin} if origin in ALLOWED_ORIGINS else {}
+    detail = (
+        f"Internal server error ({error_id}): {type(exc).__name__}: {exc}"
+        if DEBUG
+        else f"Internal server error (ref: {error_id}). Please try again."
     )
+    return JSONResponse(status_code=500, content={"detail": detail}, headers=headers)
 
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
 
 @app.post("/parse-resume")
+@_rate_limit("10/minute")
 async def parse_resume(
+    request: Request,
     file: UploadFile = File(...),
     user: dict = Depends(get_current_user),
 ):
+    filename = (file.filename or "").lower()
+    content_type = (file.content_type or "").lower()
+    if not filename.endswith(".pdf") and content_type != "application/pdf":
+        raise HTTPException(status_code=400, detail="Only PDF files are accepted.")
+
     tmp_path = None
     try:
+        total_bytes = 0
+        first_chunk = True
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            shutil.copyfileobj(file.file, tmp)
             tmp_path = tmp.name
+            while True:
+                chunk = await file.read(64 * 1024)
+                if not chunk:
+                    break
+                if first_chunk:
+                    if not chunk.startswith(b"%PDF-"):
+                        raise HTTPException(status_code=400, detail="Invalid PDF file signature.")
+                    first_chunk = False
+                total_bytes += len(chunk)
+                if total_bytes > MAX_RESUME_BYTES:
+                    raise HTTPException(status_code=413, detail="Resume PDF exceeds the 5 MB size limit.")
+                tmp.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded PDF file is empty.")
+
         text = extract_text_from_pdf(tmp_path)
         if not text or not text.strip():
             raise HTTPException(
@@ -111,33 +182,54 @@ async def parse_resume(
             os.remove(tmp_path)
 
 @app.post("/fetch-jobs")
+@_rate_limit("20/minute")
 async def get_jobs(
+    request: Request,
     job_role: str = Form(...),
     location: str = Form(""),
     job_type: str = Form(""),
     company_type: str = Form(""),
     experience_level: str = Form(""),
     resume_skills: str = Form("[]"),
+    page: int = Form(1),
     user: dict = Depends(get_current_user),
 ):
+    role_clean = job_role.strip()
+    if not role_clean:
+        raise HTTPException(status_code=400, detail="Target job role is required.")
+    if len(role_clean) > 120:
+        raise HTTPException(status_code=400, detail="Target job role is too long (max 120 chars).")
+
     try:
         parsed_skills = json.loads(resume_skills) if resume_skills else []
         if not isinstance(parsed_skills, list):
             parsed_skills = []
     except Exception:
         parsed_skills = []
-    jobs = fetch_jobs(
-        job_role,
-        location=location,
-        job_type=job_type,
-        company_type=company_type,
-        experience_level=experience_level,
-        resume_skills=parsed_skills
-    )
-    return {"jobs": jobs}
+
+    try:
+        jobs = fetch_jobs(
+            role_clean,
+            location=location,
+            job_type=job_type,
+            company_type=company_type,
+            experience_level=experience_level,
+            resume_skills=parsed_skills,
+            page=max(1, min(10, int(page))),
+        )
+    except JobFetchError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    reported_ids = get_user_reported_job_ids(user["sub"], access_token=user.get("_access_token"))
+    if reported_ids:
+        jobs = [j for j in jobs if j.get("job_id") not in reported_ids]
+
+    return {"jobs": jobs, "page": max(1, min(10, int(page)))}
 
 @app.post("/match")
+@_rate_limit("30/minute")
 async def get_match(
+    request: Request,
     resume_skills: str = Form(...),
     job_skills: str | None = Form(None),
     job_description: str | None = Form(None),
@@ -164,7 +256,9 @@ async def get_match(
     return result
 
 @app.post("/job-skills")
+@_rate_limit("30/minute")
 async def get_job_skills(
+    request: Request,
     job_description: str = Form(...),
     user: dict = Depends(get_current_user),
 ):
@@ -172,7 +266,9 @@ async def get_job_skills(
     return {"job_skills": skills}
 
 @app.post("/optimize-resume")
+@_rate_limit("10/minute")
 async def improve_resume(
+    request: Request,
     resume_text: str = Form(...),
     missing_skills: str = Form(...),
     user: dict = Depends(get_current_user),
@@ -181,7 +277,9 @@ async def improve_resume(
     return {"improved_resume": improved}
 
 @app.post("/generate-email")
+@_rate_limit("10/minute")
 async def get_email(
+    request: Request,
     resume_text: str = Form(...),
     job_title: str = Form(...),
     company: str = Form(...),
@@ -191,7 +289,9 @@ async def get_email(
     return {"email": email}
 
 @app.post("/ats-score")
+@_rate_limit("10/minute")
 async def get_ats(
+    request: Request,
     resume_text: str = Form(...),
     job_description: str = Form(...),
     user: dict = Depends(get_current_user),
@@ -200,7 +300,9 @@ async def get_ats(
     return result
 
 @app.post("/skill-roadmap")
+@_rate_limit("10/minute")
 async def get_roadmap(
+    request: Request,
     missing_skills: str = Form(...),
     user: dict = Depends(get_current_user),
 ):
@@ -209,7 +311,9 @@ async def get_roadmap(
     return {"roadmap": result}
 
 @app.post("/tailor-resume")
+@_rate_limit("10/minute")
 async def tailor_resume_endpoint(
+    request: Request,
     resume_text: str = Form(...),
     job_description: str = Form(...),
     user: dict = Depends(get_current_user),
@@ -408,7 +512,7 @@ async def send_test_digest(
             "company": "Job Search OS Demo",
             "location": sample_location,
             "score": max(int(row.get("min_score", 40)), 82),
-            "link": "https://ai-job-matcher-frontend-ten.vercel.app",
+            "link": FRONTEND_URL,
         }
     ]
     unsub_token = row.get("unsubscribe_token") or ""
@@ -440,11 +544,12 @@ async def verify_digest_email_endpoint(token: str = ""):
             "<h1>Verification link expired or invalid</h1><p>Please request a new verification email from Daily Digest.</p>",
             status_code=400,
         )
+    safe_home = html.escape(FRONTEND_URL, quote=True)
     return HTMLResponse(
         "<html><body style='font-family:sans-serif;background:#080C14;color:#f8fafc;padding:40px;text-align:center;'>"
         "<h1 style='color:#10b981;'>Email Verified</h1>"
         "<p>Your Daily Job Digest is now confirmed.</p>"
-        "<p><a href='https://ai-job-matcher-frontend-ten.vercel.app' style='color:#fbbf24;'>Return to Job Search OS</a></p>"
+        f"<p><a href='{safe_home}' style='color:#fbbf24;'>Return to Job Search OS</a></p>"
         "</body></html>"
     )
 
@@ -457,11 +562,12 @@ async def unsubscribe_digest_endpoint(token: str = ""):
     updated = unsubscribe_digest_by_token(token)
     if not updated:
         return HTMLResponse("<h1>Unsubscribe link not found</h1>", status_code=404)
+    safe_home = html.escape(FRONTEND_URL, quote=True)
     return HTMLResponse(
         "<html><body style='font-family:sans-serif;background:#080C14;color:#f8fafc;padding:40px;text-align:center;'>"
         "<h1 style='color:#fbbf24;'>Unsubscribed</h1>"
         "<p>You have been unsubscribed from Daily Job Digest emails.</p>"
-        "<p><a href='https://ai-job-matcher-frontend-ten.vercel.app' style='color:#fbbf24;'>Manage preferences in Job Search OS</a></p>"
+        f"<p><a href='{safe_home}' style='color:#fbbf24;'>Manage preferences in Job Search OS</a></p>"
         "</body></html>"
     )
 
@@ -552,6 +658,28 @@ async def get_resume_endpoint(user: dict = Depends(get_current_user)):
     if not data:
         return {"resume_text": None, "resume_skills": [], "updated_at": None}
     return data
+
+
+@app.delete("/resume")
+async def delete_resume_endpoint(user: dict = Depends(get_current_user)):
+    """Erase the authenticated user's stored resume text and skills."""
+    delete_resume(user["sub"], access_token=user.get("_access_token"))
+    return {"status": "deleted"}
+
+
+@app.delete("/account")
+@_rate_limit("3/minute")
+async def delete_account_endpoint(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """DPDP Act right to erasure: delete all user data and Auth account when permitted."""
+    result = delete_user_account_data(
+        user["sub"],
+        user_email=user.get("email") or "",
+        access_token=user.get("_access_token"),
+    )
+    return {"status": "deleted", **result}
 
 
 # ── Saved searches ────────────────────────────────────────────────────────────
@@ -734,7 +862,9 @@ async def get_resume_diff(
 
 
 @app.post("/semantic-match")
+@_rate_limit("10/minute")
 async def get_semantic_match(
+    request: Request,
     resume_skills: str = Form(...),
     job_description: str = Form(...),
     threshold: int = Form(50),
@@ -754,7 +884,9 @@ async def get_semantic_match(
 
 
 @app.post("/interview-prep")
+@_rate_limit("10/minute")
 async def get_interview_prep(
+    request: Request,
     resume_text: str = Form(...),
     job_description: str = Form(...),
     user: dict = Depends(get_current_user),
@@ -776,8 +908,14 @@ async def cache_info(user: dict = Depends(get_current_user)):
 
 
 @app.post("/cache/clear")
-async def cache_clear(user: dict = Depends(get_current_user)):
-    """Clear in-memory cache to force fresh JSearch lookups."""
+async def cache_clear(
+    x_admin_secret: str = Header(default=""),
+    user: dict = Depends(get_current_user),
+):
+    """Clear in-memory cache (requires admin/digest secret header)."""
+    expected_secret = os.getenv("ADMIN_SECRET", "").strip() or os.getenv("DIGEST_SECRET", "").strip()
+    if not expected_secret or not secrets.compare_digest(x_admin_secret, expected_secret):
+        raise HTTPException(status_code=403, detail="Admin secret required to clear cache.")
     clear_job_cache()
     return {"status": "cache cleared"}
 
@@ -785,7 +923,9 @@ async def cache_clear(user: dict = Depends(get_current_user)):
 # ── Feature 6: Assisted Apply ────────────────────────────────────────────────
 
 @app.post("/apply-pack")
+@_rate_limit("10/minute")
 async def get_apply_pack(
+    request: Request,
     resume_text: str = Form(...),
     job_title: str = Form(...),
     company: str = Form(...),
@@ -819,7 +959,9 @@ _EXPORT_MEDIA_TYPES = {
 
 
 @app.post("/export-resume")
+@_rate_limit("15/minute")
 async def export_resume_endpoint(
+    request: Request,
     resume_text: str = Form(...),
     format: str = Form("pdf"),
     company: str = Form(""),
@@ -846,4 +988,95 @@ async def export_resume_endpoint(
         media_type=_EXPORT_MEDIA_TYPES[fmt],
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ── Feature 8: Job Quality Reporting & User Feedback ─────────────────────────
+
+_REPORT_REASONS = {"expired", "broken_link", "scam_or_fake", "duplicate", "other"}
+_FEEDBACK_CATEGORIES = {"bug", "feature", "data_quality", "privacy", "other"}
+
+
+class JobReportIn(BaseModel):
+    job_id: str
+    title: str
+    company: str
+    link: str = ""
+    reason: str = "other"
+    details: str = ""
+
+
+class FeedbackIn(BaseModel):
+    category: str = "other"
+    message: str
+
+
+@app.post("/jobs/report")
+@_rate_limit("10/minute")
+async def report_job_endpoint(
+    request: Request,
+    body: JobReportIn,
+    user: dict = Depends(get_current_user),
+):
+    """Flag a fake, expired, duplicate, or broken-link job listing."""
+    reason = body.reason.strip().lower()
+    if reason not in _REPORT_REASONS:
+        raise HTTPException(status_code=400, detail="Invalid report reason.")
+    if not body.job_id.strip():
+        raise HTTPException(status_code=400, detail="job_id is required.")
+
+    details = body.details.strip()[:1000]
+    try:
+        create_job_report(
+            user_id=user["sub"],
+            job_id=body.job_id.strip(),
+            title=body.title.strip()[:200],
+            company=body.company.strip()[:200],
+            link=body.link.strip()[:500],
+            reason=reason,
+            details=details,
+            access_token=user.get("_access_token"),
+        )
+    except Exception as exc:
+        logger.warning("Failed to persist job report in Supabase: %s", exc)
+    logger.info("Job reported by user=%s job_id=%s reason=%s", user["sub"], body.job_id, reason)
+    return {"status": "reported", "job_id": body.job_id.strip()}
+
+
+@app.post("/feedback")
+@_rate_limit("5/minute")
+async def submit_feedback_endpoint(
+    request: Request,
+    body: FeedbackIn,
+    user: dict = Depends(get_current_user),
+):
+    """Collect user feedback/support requests and optionally forward via Resend."""
+    msg = body.message.strip()
+    if len(msg) < 5 or len(msg) > 2000:
+        raise HTTPException(status_code=400, detail="Feedback message must be 5 to 2000 characters.")
+    category = body.category.strip().lower()
+    if category not in _FEEDBACK_CATEGORIES:
+        category = "other"
+
+    user_email = user.get("email") or ""
+    stored = False
+    emailed = False
+    try:
+        create_feedback(
+            user_id=user["sub"],
+            email=user_email,
+            category=category,
+            message=msg,
+            access_token=user.get("_access_token"),
+        )
+        stored = True
+    except Exception as exc:
+        logger.warning("Failed to persist feedback in Supabase: %s", exc)
+
+    try:
+        emailed = send_feedback_email(user_email, category, msg)
+    except Exception as exc:
+        logger.warning("Failed to email feedback: %s", exc)
+
+    logger.info("Feedback received user=%s category=%s stored=%s emailed=%s", user["sub"], category, stored, emailed)
+    return {"status": "received", "stored": stored, "emailed": emailed}
 

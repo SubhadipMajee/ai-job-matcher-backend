@@ -103,6 +103,63 @@ def format_posted_date(iso_date):
         return ""
 
 
+class JobFetchError(Exception):
+    """Raised when the upstream job provider fails or is misconfigured."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _parse_utc_datetime(iso_date: str | None) -> datetime.datetime | None:
+    if not iso_date or not isinstance(iso_date, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def is_job_expired_or_stale(job: dict, max_age_days: int | None = None) -> bool:
+    """Return True when a job listing is past its expiration timestamp or older than max_age_days."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    exp_dt = _parse_utc_datetime(job.get("job_offer_expiration_datetime_utc"))
+    if exp_dt and exp_dt < now:
+        return True
+
+    if max_age_days is None:
+        try:
+            max_age_days = int(os.getenv("MAX_JOB_AGE_DAYS", "30"))
+        except ValueError:
+            max_age_days = 30
+
+    if max_age_days > 0:
+        posted_dt = _parse_utc_datetime(job.get("job_posted_at_datetime_utc"))
+        if posted_dt and (now - posted_dt).days > max_age_days:
+            return True
+
+    return False
+
+
+def normalize_apply_link(raw_link: str | None) -> tuple[str, bool]:
+    """Validate that an apply link is an HTTP(S) URL rather than missing or '#'."""
+    link = (raw_link or "").strip()
+    if link.startswith(("https://", "http://")) and len(link) > 10:
+        return link, True
+    return "", False
+
+
+def build_job_id(raw_job: dict, title: str, company: str) -> str:
+    """Build a deterministic job ID from provider job_id or normalized title+company."""
+    provider_id = (raw_job.get("job_id") or "").strip()
+    if provider_id:
+        return provider_id
+    return f"{title}|{company}".lower().replace(" ", "-")
+
+
 def compute_quick_score(text, resume_skills):
     if not resume_skills or not text:
         return 0, [], []
@@ -142,15 +199,37 @@ def compute_quick_score(text, resume_skills):
     return score, matched, combined_missing
 
 
-def fetch_jobs(job_role, location="", job_type="", company_type="", experience_level="", resume_skills=None, num_results=10):
-    cache_key = make_job_cache_key(job_role, location, job_type, company_type, experience_level, num_results)
+def fetch_jobs(
+    job_role,
+    location="",
+    job_type="",
+    company_type="",
+    experience_level="",
+    resume_skills=None,
+    num_results=10,
+    page=1,
+):
+    safe_page = max(1, int(page or 1))
+    cache_key = make_job_cache_key(
+        job_role,
+        location,
+        job_type,
+        company_type,
+        experience_level,
+        num_results,
+        page=safe_page,
+    )
     cached = get_cached_jobs(cache_key)
 
     raw_jobs = cached
     if raw_jobs is None:
+        api_key = (os.getenv("JSEARCH_API_KEY") or "").strip()
+        if not api_key:
+            raise JobFetchError("Job search provider is not configured on the server.", status_code=503)
+
         url = "https://jsearch.p.rapidapi.com/search"
         headers = {
-            "X-RapidAPI-Key": os.getenv("JSEARCH_API_KEY"),
+            "X-RapidAPI-Key": api_key,
             "X-RapidAPI-Host": "jsearch.p.rapidapi.com"
         }
 
@@ -177,7 +256,7 @@ def fetch_jobs(job_role, location="", job_type="", company_type="", experience_l
 
         params = {
             "query": query,
-            "page": "1",
+            "page": str(safe_page),
             "num_pages": "1",
             "num_results": num_results
         }
@@ -195,13 +274,39 @@ def fetch_jobs(job_role, location="", job_type="", company_type="", experience_l
             if experience_level.upper() in exp_req_map:
                 params["job_requirements"] = exp_req_map[experience_level.upper()]
 
-        response = requests.get(url, headers=headers, params=params)
-        data = response.json()
-        raw_jobs = data.get("data", [])
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=15)
+        except requests.Timeout as exc:
+            raise JobFetchError("Job search provider timed out. Please retry.", status_code=504) from exc
+        except requests.RequestException as exc:
+            raise JobFetchError("Unable to reach job search provider.", status_code=502) from exc
+
+        if response.status_code == 429:
+            raise JobFetchError("Job search provider quota reached. Please try again shortly.", status_code=429)
+        if response.status_code >= 400:
+            raise JobFetchError("Job search provider returned an error.", status_code=502)
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise JobFetchError("Invalid response from job search provider.", status_code=502) from exc
+
+        raw_jobs = data.get("data", []) or []
         set_cached_jobs(cache_key, raw_jobs)
 
     jobs = []
+    seen_keys = set()
     for job in raw_jobs:
+        if is_job_expired_or_stale(job):
+            continue
+
+        title = (job.get("job_title") or "Software Engineer").strip()
+        company = (job.get("employer_name") or "Company").strip()
+        job_id = build_job_id(job, title, company)
+        dedupe_key = (title.lower(), company.lower())
+        if dedupe_key in seen_keys or job_id in seen_keys:
+            continue
+
         req_exp = job.get("job_required_experience") or {}
         months = req_exp.get("required_experience_in_months")
         exp_text = ""
@@ -213,7 +318,7 @@ def fetch_jobs(job_role, location="", job_type="", company_type="", experience_l
         elif req_exp.get("no_experience_required"):
             exp_text = "Entry Level (0 yrs)"
         else:
-            title_lower = (job.get("job_title") or "").lower()
+            title_lower = title.lower()
             if "senior" in title_lower or "sr." in title_lower:
                 exp_text = "5+ yrs (Senior)"
             elif "lead" in title_lower or "principal" in title_lower or "staff" in title_lower:
@@ -241,12 +346,15 @@ def fetch_jobs(job_role, location="", job_type="", company_type="", experience_l
         posted_str = format_posted_date(job.get("job_posted_at_datetime_utc"))
         highlights = job.get("job_highlights") or {}
         qualifications = highlights.get("Qualifications", [])[:3]
+        apply_link, has_valid_link = normalize_apply_link(job.get("job_apply_link"))
 
         item = {
-            "title": job.get("job_title") or "Software Engineer",
-            "company": job.get("employer_name") or "Company",
+            "job_id": job_id,
+            "title": title,
+            "company": company,
             "description": job.get("job_description") or "",
-            "link": job.get("job_apply_link") or "#",
+            "link": apply_link,
+            "has_valid_link": has_valid_link,
             "location": location_str,
             "job_type": job.get("job_employment_type", ""),
             "experience": exp_text,
@@ -262,6 +370,9 @@ def fetch_jobs(job_role, location="", job_type="", company_type="", experience_l
         # P0 Issue 2 Fix: Respect experience filter strictly
         if not matches_experience_filter(item, experience_level):
             continue
+
+        seen_keys.add(dedupe_key)
+        seen_keys.add(job_id)
 
         # P0 Issue 1 Fix: Compute automatic quick score for every job card
         combined_text = f"{item['title']} {item['description']}"
