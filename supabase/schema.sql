@@ -76,6 +76,16 @@ CREATE INDEX IF NOT EXISTS idx_digest_settings_active ON digest_settings (active
 CREATE INDEX IF NOT EXISTS idx_digest_settings_verify_tok ON digest_settings (verification_token) WHERE verification_token IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_digest_settings_unsub_tok ON digest_settings (unsubscribe_token) WHERE unsubscribe_token IS NOT NULL;
 
+-- Ensure newer digest_settings columns exist on pre-existing tables
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS verified boolean DEFAULT false;
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS verification_token text;
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS unsubscribe_token text;
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS timezone text DEFAULT 'UTC';
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS delivery_time_utc text DEFAULT '07:00';
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS keyword_only boolean DEFAULT false;
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS last_sent_at timestamptz;
+ALTER TABLE digest_settings ADD COLUMN IF NOT EXISTS last_sent_count int;
+
 CREATE TABLE IF NOT EXISTS sent_jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   settings_id uuid NOT NULL REFERENCES digest_settings(id) ON DELETE CASCADE,
@@ -121,11 +131,24 @@ ALTER TABLE sent_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE job_reports ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_feedback ENABLE ROW LEVEL SECURITY;
 
--- Policies (own rows)
+-- Policies (idempotent own-row policies)
+DROP POLICY IF EXISTS "own_profile" ON user_profiles;
 CREATE POLICY "own_profile" ON user_profiles FOR ALL USING (id = auth.uid()) WITH CHECK (id = auth.uid());
+
+DROP POLICY IF EXISTS "own_searches" ON saved_searches;
 CREATE POLICY "own_searches" ON saved_searches FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "own_saved_jobs" ON saved_jobs;
 CREATE POLICY "own_saved_jobs" ON saved_jobs FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "own_applications" ON applications;
 CREATE POLICY "own_applications" ON applications FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "own_job_reports" ON job_reports;
 CREATE POLICY "own_job_reports" ON job_reports FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "own_feedback" ON user_feedback;
 CREATE POLICY "own_feedback" ON user_feedback FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "own_digest" ON digest_settings;
 CREATE POLICY "own_digest" ON digest_settings FOR ALL USING (email = auth.jwt() ->> 'email') WITH CHECK (email = auth.jwt() ->> 'email');
