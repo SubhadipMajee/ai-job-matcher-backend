@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
   created_at timestamptz DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_user_feedback_created ON user_feedback (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_feedback_user_id ON user_feedback (user_id);
 
 -- Enable Row Level Security (RLS)
 ALTER TABLE user_profiles ENABLE ROW LEVEL SECURITY;
@@ -131,24 +132,28 @@ ALTER TABLE sent_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE job_reports ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_feedback ENABLE ROW LEVEL SECURITY;
 
--- Policies (idempotent own-row policies)
+-- Policies (idempotent own-row policies using (select auth.uid()) for performance)
+DROP POLICY IF EXISTS "own rows" ON user_profiles;
 DROP POLICY IF EXISTS "own_profile" ON user_profiles;
-CREATE POLICY "own_profile" ON user_profiles FOR ALL USING (id = auth.uid()) WITH CHECK (id = auth.uid());
+CREATE POLICY "own_profile" ON user_profiles FOR ALL TO authenticated USING (id = (select auth.uid())) WITH CHECK (id = (select auth.uid()));
 
+DROP POLICY IF EXISTS "own rows" ON saved_searches;
 DROP POLICY IF EXISTS "own_searches" ON saved_searches;
-CREATE POLICY "own_searches" ON saved_searches FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_searches" ON saved_searches FOR ALL TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
 
+DROP POLICY IF EXISTS "own rows" ON saved_jobs;
 DROP POLICY IF EXISTS "own_saved_jobs" ON saved_jobs;
-CREATE POLICY "own_saved_jobs" ON saved_jobs FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_saved_jobs" ON saved_jobs FOR ALL TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
 
+DROP POLICY IF EXISTS "Users manage their own applications" ON applications;
 DROP POLICY IF EXISTS "own_applications" ON applications;
-CREATE POLICY "own_applications" ON applications FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_applications" ON applications FOR ALL TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
 
 DROP POLICY IF EXISTS "own_job_reports" ON job_reports;
-CREATE POLICY "own_job_reports" ON job_reports FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_job_reports" ON job_reports FOR ALL TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
 
 DROP POLICY IF EXISTS "own_feedback" ON user_feedback;
-CREATE POLICY "own_feedback" ON user_feedback FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY "own_feedback" ON user_feedback FOR ALL TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
 
 DROP POLICY IF EXISTS "own_digest" ON digest_settings;
-CREATE POLICY "own_digest" ON digest_settings FOR ALL USING (email = auth.jwt() ->> 'email') WITH CHECK (email = auth.jwt() ->> 'email');
+CREATE POLICY "own_digest" ON digest_settings FOR ALL TO authenticated USING (email = ((select auth.jwt()) ->> 'email')) WITH CHECK (email = ((select auth.jwt()) ->> 'email'));
