@@ -155,5 +155,27 @@ CREATE POLICY "own_job_reports" ON job_reports FOR ALL TO authenticated USING (u
 DROP POLICY IF EXISTS "own_feedback" ON user_feedback;
 CREATE POLICY "own_feedback" ON user_feedback FOR ALL TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
 
+DROP POLICY IF EXISTS "Allow read and write on digest_settings" ON digest_settings;
+DROP POLICY IF EXISTS "Anyone can manage digest_settings" ON digest_settings;
 DROP POLICY IF EXISTS "own_digest" ON digest_settings;
 CREATE POLICY "own_digest" ON digest_settings FOR ALL TO authenticated USING (email = ((select auth.jwt()) ->> 'email')) WITH CHECK (email = ((select auth.jwt()) ->> 'email'));
+
+DROP POLICY IF EXISTS "Allow read and write on sent_jobs" ON sent_jobs;
+DROP POLICY IF EXISTS "Anyone can manage sent_jobs" ON sent_jobs;
+DROP POLICY IF EXISTS "own_sent_jobs" ON sent_jobs;
+CREATE POLICY "own_sent_jobs" ON sent_jobs
+  FOR ALL TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM digest_settings d
+      WHERE d.id = sent_jobs.settings_id
+        AND d.email = ((select auth.jwt()) ->> 'email')
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM digest_settings d
+      WHERE d.id = sent_jobs.settings_id
+        AND d.email = ((select auth.jwt()) ->> 'email')
+    )
+  );
